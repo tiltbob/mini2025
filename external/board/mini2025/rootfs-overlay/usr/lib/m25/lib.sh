@@ -115,11 +115,11 @@ flush_results() { # [subdir relative to RUNDIR]; no argument = everything
 	_dst="$DATA_MNT/results/$RUN_NAME"
 	mkdir -p "$_dst"
 	if [ "$FLUSH_PENDING" = 1 ] || [ -z "${1:-}" ]; then
-		cp -a "$RUNDIR/." "$_dst/" 2>/dev/null
+		cp -r "$RUNDIR/." "$_dst/" 2>/dev/null
 	else
-		for _f in "$RUNDIR"/*; do [ -f "$_f" ] && cp -a "$_f" "$_dst/"; done
+		for _f in "$RUNDIR"/*; do [ -f "$_f" ] && cp "$_f" "$_dst/"; done
 		mkdir -p "$_dst/$1"
-		cp -a "$RUNDIR/$1/." "$_dst/$1/" 2>/dev/null
+		cp -r "$RUNDIR/$1/." "$_dst/$1/" 2>/dev/null
 	fi
 	_rc=$?
 	data_umount

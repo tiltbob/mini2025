@@ -5,7 +5,11 @@ export HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin TERM=linux
 if [ ! -e /run/m25/console-done ]; then
 	mkdir -p /run/m25
 	: > /run/m25/console-done
+	# Ctrl+C must reach m25-run (which cleans up and exits) but not kill this
+	# wrapper; a handler, unlike "ignore", is not inherited by the child.
+	trap : INT
 	/usr/sbin/m25-run
+	trap - INT
 fi
 echo
 echo "Root shell on tty1. More shells: Alt+F2, Alt+F3."
