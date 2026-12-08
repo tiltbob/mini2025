@@ -56,7 +56,8 @@ load_from_stick() {
 	local _f _c
 	group_load usb
 	if ! data_wait 25 || ! data_mount; then
-		warn "results partition ($DATA_LABEL) not found on any USB device"
+		warn "results partition ($DATA_LABEL) not usable: ${DATA_ERR:-not found on any USB device}"
+		{ blkid; cat /proc/partitions; grep -E 'fat|nls' /proc/modules; dmesg | tail -n 15; } 2>&1 | sed 's/^/m25: stick-debug: /' > /dev/console
 		return 1
 	fi
 	[ -f "$DATA_MNT/mini2025.conf" ] && tr -d '\r' < "$DATA_MNT/mini2025.conf" > "$CONF"

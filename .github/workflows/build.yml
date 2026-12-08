@@ -135,6 +135,7 @@ jobs:
           retention-days: 14
 
       - name: Upload image and configs
+        if: always() && steps.ver.outputs.version != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image-${{ matrix.variant }}

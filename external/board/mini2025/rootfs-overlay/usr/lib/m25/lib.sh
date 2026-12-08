@@ -77,10 +77,23 @@ data_find() {
 
 data_mounted() { grep -q " $DATA_MNT vfat " /proc/mounts; }
 
+# DATA_ERR holds the reason for the last failure, for the operator.
+DATA_ERR=""
 data_mount() {
+	local _dev _try
 	data_mounted && return 0
-	_dev=$(data_find) || return 1
-	mount -t vfat -o rw,noatime,utf8,errors=remount-ro "$_dev" "$DATA_MNT" 2>/dev/null
+	_try=0
+	while [ "$_try" -lt 5 ]; do
+		if _dev=$(data_find); then
+			DATA_ERR=$(mount -t vfat -o rw,noatime,utf8,errors=remount-ro "$_dev" "$DATA_MNT" 2>&1) && return 0
+			DATA_ERR="mount $_dev: $DATA_ERR"
+		else
+			DATA_ERR="no USB partition labelled $DATA_LABEL"
+		fi
+		_try=$((_try + 1))
+		sleep 1
+	done
+	return 1
 }
 
 data_umount() {

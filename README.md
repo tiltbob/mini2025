@@ -193,7 +193,10 @@ image attached as a USB stick):
 - the plan parser (also tested separately, including malformed plans)
 - driver groups load and unload, including a configuration with the whole
   USB stack removed whose results are written once USB is back
-- real suspend-to-idle cycles woken by the RTC alarm
+- real suspend-to-idle entry and resume through the harness's cycle code.
+  The wake-up is a key press injected by the test, not the harness's RTC
+  alarm: under QEMU the alarm did not wake a guest from suspend-to-idle, so
+  **the RTC wake path is unverified until hardware**
 - a complete results tree lands on the data partition and
   `tools/m25-report` reads it
 - the report generator against synthetic results covering pass, flaky,
