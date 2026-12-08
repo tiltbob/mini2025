@@ -1,0 +1,5 @@
+title Trigger: timer versus lid close versus power button (needs you at the device)
+set modules=full,-coldplug duration=60
+config trig-rtc   cycles=2 trigger=rtc
+config trig-lid   cycles=2 trigger=lid
+config trig-power cycles=2 trigger=power

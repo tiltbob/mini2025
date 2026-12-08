@@ -1,0 +1,9 @@
+title Kernel parameter comparison: boot this plan once per parameter set
+# Kernel parameters need a reboot. Run this plan from the normal boot menu
+# entry and again from the "acpi.ec_no_wakeup=1" entry; the report keeps the
+# two apart by the "kparams" column. The lid/power cycles show whether the
+# parameter costs lid-open or power-button wake.
+set modules=full,-coldplug duration=60
+config kp-rtc    cycles=5 trigger=rtc
+config kp-lid    cycles=1 trigger=lid
+config kp-power  cycles=1 trigger=power

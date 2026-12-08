@@ -1,0 +1,16 @@
+title Subtractive: everything loaded, then one group removed at a time
+# Complements "additive": if "full" does not reach S0i3, the configuration
+# that does names the blocking group. gpu and coldplug cannot be unloaded
+# without a reboot and are therefore not in this list.
+set cycles=3 duration=60 trigger=rtc
+config s-full        modules=full,-coldplug
+config s-no-imu      modules=full,-coldplug,-imu
+config s-no-fan      modules=full,-coldplug,-fan
+config s-no-bt       modules=full,-coldplug,-bt
+config s-no-wifi     modules=full,-coldplug,-wifi
+config s-no-audio    modules=full,-coldplug,-audio
+config s-no-hid      modules=full,-coldplug,-hid
+config s-no-touchpad modules=full,-coldplug,-touchpad
+config s-no-platform modules=full,-coldplug,-platform
+config s-no-tb       modules=full,-coldplug,-tb
+config s-no-nvme     modules=full,-coldplug,-nvme

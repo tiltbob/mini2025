@@ -1,0 +1,7 @@
+title Baseline: fewest possible drivers, 60 s timer-woken s2idle, repeated
+# "usb-only" keeps just the USB stack that the results stick needs.
+# "min" unloads even that: results stay in RAM during those cycles and are
+# written to the stick afterwards.
+set cycles=5 duration=60 trigger=rtc health=off
+config usb-only modules=usb
+config min      modules=none

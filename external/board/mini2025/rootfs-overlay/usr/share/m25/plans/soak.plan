@@ -1,0 +1,3 @@
+title Long soak: one 90-minute sleep on battery for a trustworthy drain figure
+set modules=full,-coldplug trigger=rtc need_battery=1
+config soak-90min cycles=1 duration=5400

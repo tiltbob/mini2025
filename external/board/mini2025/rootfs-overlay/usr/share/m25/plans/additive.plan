@@ -1,0 +1,20 @@
+title Additive: add one driver group at a time on top of the baseline
+# Each configuration is the previous one plus one group. The report shows
+# the first group at which hardware sleep changes (in either direction: on
+# AMD the SoC is not expected to reach S0i3 until GPU, USB, NVMe and USB4
+# all have drivers that put them into D3).
+set cycles=3 duration=60 trigger=rtc
+config a00-usb       modules=usb
+config a01-gpu       modules=usb,gpu
+config a02-nvme      modules=usb,gpu,nvme
+config a03-tb        modules=usb,gpu,nvme,tb
+config a04-platform  modules=usb,gpu,nvme,tb,platform
+config a05-i2c       modules=usb,gpu,nvme,tb,platform,i2c
+config a06-touchpad  modules=usb,gpu,nvme,tb,platform,i2c,touchpad
+config a07-hid       modules=usb,gpu,nvme,tb,platform,i2c,touchpad,hid
+config a08-audio     modules=usb,gpu,nvme,tb,platform,i2c,touchpad,hid,audio
+config a09-wifi      modules=usb,gpu,nvme,tb,platform,i2c,touchpad,hid,audio,wifi
+config a10-bt        modules=usb,gpu,nvme,tb,platform,i2c,touchpad,hid,audio,wifi,bt
+config a11-fan       modules=usb,gpu,nvme,tb,platform,i2c,touchpad,hid,audio,wifi,bt,fan
+config a12-imu       modules=usb,gpu,nvme,tb,platform,i2c,touchpad,hid,audio,wifi,bt,fan,imu
+config a13-coldplug  modules=full

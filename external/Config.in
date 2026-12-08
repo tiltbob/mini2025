@@ -1,0 +1,1 @@
+# No extra packages: the harness is plain shell in the rootfs overlay.

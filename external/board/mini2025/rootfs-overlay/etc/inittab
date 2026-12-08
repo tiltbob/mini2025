@@ -1,0 +1,17 @@
+# busybox init for the mini2025 sleep harness
+::sysinit:/bin/mount -t proc proc /proc
+::sysinit:/bin/mount -o remount,rw /
+::sysinit:/bin/mkdir -p /dev/pts /dev/shm
+::sysinit:/bin/mount -a
+::sysinit:/bin/mkdir -p /run/lock/subsys
+::sysinit:/bin/hostname -F /etc/hostname
+::sysinit:/etc/init.d/rcS
+
+# tty1: the harness, then a shell. tty2/tty3 (Alt+F2, Alt+F3): root shells.
+tty1::respawn:/usr/sbin/m25-console
+tty2::respawn:-/bin/sh
+tty3::respawn:-/bin/sh
+
+::ctrlaltdel:/sbin/reboot
+::shutdown:/etc/init.d/rcK
+::shutdown:/bin/umount -a -r

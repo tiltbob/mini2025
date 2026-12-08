@@ -1,0 +1,473 @@
+#!/usr/bin/env python3
+"""Turn mini2025 results directories into a Markdown summary and CSV files.
+
+    tools/m25-report RESULTS_DIR [RESULTS_DIR ...] [-o OUTDIR]
+
+RESULTS_DIR is the results/ directory from the stick (containing run-*
+directories), or a single run directory. Several can be given, e.g. one per
+kernel image. Output: OUTDIR/report.md, OUTDIR/report.csv (one row per
+kernel + kernel parameters + configuration) and OUTDIR/cycles.csv (one row
+per suspend cycle). Only the Python standard library is used.
+
+The input format is documented in docs/results-format.md (schema 1).
+"""
+import argparse
+import csv
+import os
+import re
+import statistics
+import sys
+from collections import Counter, OrderedDict
+
+SUPPORTED_SCHEMA = {"1"}
+LOW_CONFIDENCE_SECONDS = 1800  # less total sleep than this: drain is a rough figure
+
+
+def read_env(path):
+    """key=value file -> dict (later keys win, values keep '=' characters)."""
+    data = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.rstrip("\r\n")
+                if "=" in line and not line.startswith("#"):
+                    key, value = line.split("=", 1)
+                    data[key.strip()] = value.strip()
+    except OSError:
+        pass
+    return data
+
+
+def to_float(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def find_runs(paths):
+    runs = []
+    for path in paths:
+        if os.path.isfile(os.path.join(path, "run.env")):
+            runs.append(path)
+            continue
+        if not os.path.isdir(path):
+            sys.exit(f"m25-report: {path} is not a directory")
+        for name in sorted(os.listdir(path)):
+            sub = os.path.join(path, name)
+            if os.path.isfile(os.path.join(sub, "run.env")):
+                runs.append(sub)
+    return runs
+
+
+def kernel_sort_key(version):
+    """Sort uname -r strings: 6.18.67-m25 < 7.3.8-m25 < 7.4.0-rc6-m25 < 7.4.0-m25."""
+    nums = [int(n) for n in re.findall(r"\d+", version.split("-")[0])][:3]
+    nums += [0] * (3 - len(nums))
+    rc = re.search(r"-rc(\d+)", version)
+    return (*nums, int(rc.group(1)) if rc else 10**6)
+
+
+class Cycle:
+    def __init__(self, env, run, config, path):
+        self.env = env
+        self.run = run
+        self.config = config
+        self.path = path
+        self.verdict = env.get("s0i3", "UNKNOWN") or "UNKNOWN"
+        self.slept = to_float(env.get("slept_s"))
+        self.residency = to_float(env.get("residency_pct"))
+        self.e0 = to_float(env.get("energy_before_uwh"))
+        self.e1 = to_float(env.get("energy_after_uwh"))
+        self.drain_valid = (
+            self.e0 is not None
+            and self.e1 is not None
+            and self.slept
+            and env.get("suspend_rc", "0") == "0"
+            and env.get("ac_before") != "1"
+            and env.get("ac_after") != "1"
+        )
+        self.broken = [d for d in env.get("health_broken", "").split() if d]
+        self.no_response = [d for d in env.get("health_interactive_failed", "").split() if d]
+
+
+class Row:
+    """One configuration on one kernel with one set of kernel parameters."""
+
+    def __init__(self, kernel, kparams, name):
+        self.kernel = kernel
+        self.kparams = kparams
+        self.name = name
+        self.cycles = []
+        self.configs = []  # config.env dicts, one per run
+        self.runs = []
+        self.order = None
+
+    def add_config(self, run_name, cfg, order):
+        self.configs.append(cfg)
+        if run_name not in self.runs:
+            self.runs.append(run_name)
+        if self.order is None:
+            self.order = order
+
+    # ---- derived columns -------------------------------------------------
+    @property
+    def skipped(self):
+        return bool(self.configs) and all(c.get("status") == "skipped" for c in self.configs)
+
+    def verdict(self):
+        if self.skipped:
+            return "SKIPPED"
+        if not self.cycles:
+            return "NO DATA"
+        counts = Counter(c.verdict for c in self.cycles)
+        total = len(self.cycles)
+        if counts["PASS"] == total:
+            return "PASS"
+        if counts["PASS"] > 0:
+            return f"FLAKY ({counts['PASS']}/{total} pass)"
+        if counts["ERROR"] == total:
+            return "ERROR (suspend aborted)"
+        if counts["NOSTAT"] == total:
+            return "NO HW-SLEEP COUNTER"
+        if counts["PARTIAL"] > 0 and counts["FAIL"] == 0 and counts["ERROR"] == 0:
+            return "PARTIAL"
+        return "FAIL"
+
+    def reached_s0i3(self):
+        if self.skipped or not self.cycles:
+            return ""
+        passed = sum(1 for c in self.cycles if c.verdict == "PASS")
+        if passed == len(self.cycles):
+            return "yes"
+        return "sometimes" if passed else "no"
+
+    def residency(self):
+        values = [c.residency for c in self.cycles if c.residency is not None]
+        if not values:
+            return None, None, None
+        return statistics.median(values), min(values), max(values)
+
+    def drain(self):
+        """Energy-weighted average over all valid cycles: total uWh / total h."""
+        valid = [c for c in self.cycles if c.drain_valid]
+        seconds = sum(c.slept for c in valid)
+        if not valid or seconds <= 0:
+            reasons = Counter(c.env.get("drain_note") or "invalid" for c in self.cycles)
+            return None, 0.0, ", ".join(sorted(reasons)) if self.cycles else ""
+        micro_wh = sum(c.e0 - c.e1 for c in valid)
+        return micro_wh / 1000.0 / (seconds / 3600.0), seconds, ""
+
+    def wake(self):
+        counts = Counter(c.env.get("wake_class") or "unknown" for c in self.cycles)
+        return ", ".join(f"{k} x{v}" if len(counts) > 1 or v > 1 else k for k, v in counts.most_common())
+
+    def blocker(self):
+        counts = Counter(c.env.get("blocker") for c in self.cycles if c.env.get("blocker"))
+        if self.skipped:
+            return "skipped: " + (self.configs[0].get("skip_reason") or "")
+        return " | ".join(f"{k} (x{v})" if v > 1 else k for k, v in counts.most_common(3))
+
+    def broken(self):
+        counts = Counter()
+        for c in self.cycles:
+            counts.update(c.broken)
+            counts.update(f"{d} (no response)" for d in c.no_response)
+        total = len(self.cycles)
+        return ", ".join(f"{k} {v}/{total}" for k, v in sorted(counts.items()))
+
+    def notes(self):
+        notes = []
+        early = sum(1 for c in self.cycles if c.env.get("early_wake") == "1")
+        if early:
+            notes.append(f"{early} early wake(s)")
+        for cfg in self.configs:
+            if cfg.get("aborted"):
+                notes.append("aborted: " + cfg["aborted"])
+            for key in ("fan_status", "hub_status"):
+                value = cfg.get(key, "")
+                if "absent" in value or "failed" in value or "unsupported" in value:
+                    notes.append(f"{key}={value}")
+        trig = Counter(c.env.get("trigger_note") for c in self.cycles if c.env.get("trigger_note"))
+        notes += list(trig)
+        return "; ".join(OrderedDict.fromkeys(notes))
+
+    def groups(self):
+        for cfg in self.configs:
+            if cfg.get("groups_loaded") is not None:
+                return cfg.get("groups_loaded") or "none"
+        return ""
+
+
+def load(paths):
+    runs = []
+    rows = OrderedDict()
+    warnings = []
+    for order_base, run_dir in enumerate(find_runs(paths)):
+        run = read_env(os.path.join(run_dir, "run.env"))
+        run["_dir"] = run_dir
+        run.setdefault("run_name", os.path.basename(run_dir.rstrip("/")))
+        if run.get("schema") not in SUPPORTED_SCHEMA:
+            warnings.append(f"{run['run_name']}: unknown results schema '{run.get('schema')}', read as schema 1")
+        if "finished" not in run:
+            warnings.append(f"{run['run_name']}: run did not finish (no 'finished' in run.env) - hang, power loss or still running")
+        runs.append(run)
+        cfg_root = os.path.join(run_dir, "configs")
+        if not os.path.isdir(cfg_root):
+            continue
+        for idx, cfg_name in enumerate(sorted(os.listdir(cfg_root))):
+            cfg_dir = os.path.join(cfg_root, cfg_name)
+            cfg = read_env(os.path.join(cfg_dir, "config.env"))
+            if not cfg:
+                continue
+            name = cfg.get("name", cfg_name)
+            key = (run.get("kernel", "?"), run.get("kparams", ""), name)
+            row = rows.setdefault(key, Row(*key))
+            row.add_config(run["run_name"], cfg, order_base * 1000 + idx)
+            cycle_dirs = sorted(d for d in os.listdir(cfg_dir) if d.startswith("cycle-"))
+            for cyc in cycle_dirs:
+                env = read_env(os.path.join(cfg_dir, cyc, "cycle.env"))
+                if env:
+                    row.cycles.append(Cycle(env, run, cfg, os.path.join(cfg_dir, cyc)))
+                else:
+                    warnings.append(f"{run['run_name']}/{cfg_name}/{cyc}: no cycle.env (the machine probably hung in this cycle)")
+            if cfg.get("status") == "running":
+                warnings.append(f"{run['run_name']}/{cfg_name}: configuration never completed")
+    ordered = sorted(rows.values(), key=lambda r: (kernel_sort_key(r.kernel), r.kparams, r.order))
+    return runs, ordered, warnings
+
+
+def fmt(value, pattern="{:.0f}"):
+    return "" if value is None else pattern.format(value)
+
+
+def md_escape(text):
+    return str(text).replace("|", "\\|").replace("\n", " ")
+
+
+REPORT_COLUMNS = [
+    "kernel", "kparams", "config", "driver_groups", "cycles", "reached_s0i3", "s0i3_verdict",
+    "residency_pct_median", "residency_pct_min", "residency_pct_max", "drain_mw",
+    "drain_measured_seconds", "drain_confidence", "wake_source", "blocker",
+    "broken_after_resume", "notes", "runs",
+]
+
+
+def row_record(row):
+    med, low, high = row.residency()
+    drain, seconds, why = row.drain()
+    if drain is None:
+        confidence = f"n/a ({why})" if why else "n/a"
+    elif seconds < LOW_CONFIDENCE_SECONDS:
+        confidence = "low (short total sleep)"
+    else:
+        confidence = "ok"
+    return {
+        "kernel": row.kernel,
+        "kparams": row.kparams,
+        "config": row.name,
+        "driver_groups": row.groups(),
+        "cycles": len(row.cycles),
+        "reached_s0i3": row.reached_s0i3(),
+        "s0i3_verdict": row.verdict(),
+        "residency_pct_median": fmt(med, "{:.1f}"),
+        "residency_pct_min": fmt(low, "{:.1f}"),
+        "residency_pct_max": fmt(high, "{:.1f}"),
+        "drain_mw": fmt(drain),
+        "drain_measured_seconds": fmt(seconds) if drain is not None else "",
+        "drain_confidence": confidence,
+        "wake_source": row.wake(),
+        "blocker": row.blocker(),
+        "broken_after_resume": row.broken(),
+        "notes": row.notes(),
+        "runs": " ".join(row.runs),
+    }
+
+
+def additive_findings(rows):
+    """Where hardware sleep changes between consecutive configurations."""
+    findings = []
+    groups = OrderedDict()
+    for row in rows:
+        groups.setdefault((row.kernel, row.kparams), []).append(row)
+    for (kernel, kparams), items in groups.items():
+        prev = None
+        for row in items:
+            state = row.reached_s0i3()
+            if not state:
+                continue
+            if prev is not None and state != prev.reached_s0i3():
+                before = set(prev.groups().split())
+                after = set(row.groups().split())
+                added = sorted(after - before)
+                removed = sorted(before - after)
+                delta = []
+                if added:
+                    delta.append("added " + ", ".join(added))
+                if removed:
+                    delta.append("removed " + ", ".join(removed))
+                findings.append(
+                    f"Linux {kernel}{' [' + kparams + ']' if kparams else ''}: S0i3 went from "
+                    f"**{prev.reached_s0i3()}** (`{prev.name}`) to **{state}** (`{row.name}`)"
+                    + (f" - {'; '.join(delta)}" if delta else " - same driver groups, other setting changed")
+                )
+            prev = row
+    return findings
+
+
+def prereq_failures(row):
+    for cyc_cfg_dir in {os.path.dirname(c.path) for c in row.cycles}:
+        path = os.path.join(cyc_cfg_dir, "prereq.txt")
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                return [line.strip() for line in fh if line.startswith("FAIL")]
+        except OSError:
+            continue
+    return []
+
+
+def write_markdown(path, runs, rows, warnings):
+    out = []
+    out.append("# mini2025 sleep characterisation report\n")
+    out.append("Generated by `tools/m25-report`. One row per kernel, kernel-parameter set and configuration.\n")
+
+    out.append("## Runs\n")
+    out.append("| run | kernel | kernel parameters | plan | machine | BIOS | EC | CPU | finished |")
+    out.append("|---|---|---|---|---|---|---|---|---|")
+    for run in runs:
+        out.append("| " + " | ".join(md_escape(x) for x in [
+            run.get("run_name", ""), run.get("kernel", ""), run.get("kparams", "") or "-", run.get("plan", ""),
+            f"{run.get('dmi_sys_vendor', '')} {run.get('dmi_product_name', '')}".strip(),
+            f"{run.get('bios_version', '')} ({run.get('bios_date', '')})",
+            run.get("ec_firmware_release", "") or "?", run.get("cpu", ""),
+            run.get("exit_reason", "NOT FINISHED"),
+        ]) + " |")
+    out.append("")
+
+    machines = {(r.get("dmi_product_name"), r.get("bios_version"), r.get("ec_firmware_release"), r.get("cpu")) for r in runs}
+    if len(machines) > 1:
+        out.append("> **Note:** the runs differ in machine, BIOS, EC or CPU identification. Compare rows with care.\n")
+
+    if warnings:
+        out.append("## Warnings\n")
+        out += [f"- {md_escape(w)}" for w in warnings]
+        out.append("")
+
+    out.append("## Summary\n")
+    out.append("| kernel | kernel parameters | configuration | S0i3 | residency % (median, min-max) | drain mW | wake source | blocker / failure | broken after resume |")
+    out.append("|---|---|---|---|---|---|---|---|---|")
+    for row in rows:
+        rec = row_record(row)
+        resid = rec["residency_pct_median"]
+        if resid:
+            resid += f" ({rec['residency_pct_min']}-{rec['residency_pct_max']})"
+        drain = rec["drain_mw"]
+        if drain and rec["drain_confidence"] != "ok":
+            drain += " (low confidence)"
+        elif not drain and row.cycles:
+            drain = rec["drain_confidence"]
+        out.append("| " + " | ".join(md_escape(x) for x in [
+            rec["kernel"], rec["kparams"] or "-", f"`{rec['config']}` ({rec['cycles']} cycles)", rec["s0i3_verdict"],
+            resid or "-", drain or "-", rec["wake_source"] or "-", rec["blocker"] or "-",
+            rec["broken_after_resume"] or "-",
+        ]) + " |")
+    out.append("")
+    out.append("S0i3 is PASS when the kernel's `last_hw_sleep` covers at least the configured share "
+               "(default 90 %) of the time asleep in every cycle; FLAKY when only some cycles do; "
+               "PARTIAL when hardware sleep was entered but below the threshold; FAIL when it was never "
+               "entered; ERROR when the kernel aborted the suspend. Drain is total energy over total "
+               f"sleep time of the cycles on battery; below {LOW_CONFIDENCE_SECONDS // 60} minutes of total sleep it is "
+               "marked low confidence because the fuel gauge resolution dominates.\n")
+
+    findings = additive_findings(rows)
+    out.append("## Where hardware sleep changes\n")
+    if findings:
+        out += [f"- {f}" for f in findings]
+    else:
+        out.append("No change in S0i3 result between consecutive configurations.")
+    out.append("")
+
+    kernels = sorted({r.kernel for r in rows}, key=kernel_sort_key)
+    if len(kernels) > 1:
+        out.append("## Kernel comparison\n")
+        out.append("| configuration | kernel parameters | " + " | ".join(kernels) + " |")
+        out.append("|---|---|" + "---|" * len(kernels))
+        index = {(r.name, r.kparams, r.kernel): r for r in rows}
+        seen = OrderedDict(((r.name, r.kparams), None) for r in rows)
+        for name, kparams in seen:
+            cells = []
+            for kernel in kernels:
+                row = index.get((name, kparams, kernel))
+                if row is None:
+                    cells.append("not run")
+                else:
+                    drain, _, _ = row.drain()
+                    cells.append(row.verdict() + (f", {drain:.0f} mW" if drain is not None else ""))
+            out.append(f"| `{name}` | {md_escape(kparams) or '-'} | " + " | ".join(cells) + " |")
+        out.append("")
+
+    out.append("## Failing prerequisite checks\n")
+    any_fail = False
+    for row in rows:
+        fails = prereq_failures(row)
+        if fails:
+            any_fail = True
+            out.append(f"- Linux {row.kernel}, `{row.name}`:")
+            out += [f"  - {md_escape(f)}" for f in fails]
+    if not any_fail:
+        out.append("None recorded.")
+    out.append("")
+
+    notes = [(row, row.notes()) for row in rows if row.notes()]
+    if notes:
+        out.append("## Notes\n")
+        out += [f"- Linux {row.kernel}, `{row.name}`: {md_escape(note)}" for row, note in notes]
+        out.append("")
+
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(out))
+
+
+CYCLE_COLUMNS = [
+    "run", "kernel", "kparams", "config", "cycle", "trigger", "requested_s", "slept_s", "suspend_rc",
+    "s0i3", "hw_sleep_us", "residency_pct", "drain_mw", "drain_note", "ac_before", "ac_after",
+    "energy_before_uwh", "energy_after_uwh", "early_wake", "wake_class", "wake_irq", "wake_irq_name",
+    "wake_gpe", "wake_sources", "blocker", "health_broken", "health_interactive_failed",
+    "fan_rpm_before", "fan_rpm_after", "pwm_enable_before", "pwm_enable_at_resume", "max_temp_mc_after",
+]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("results", nargs="+", help="results directory or run directory")
+    parser.add_argument("-o", "--output", default="m25-report", help="output directory (default: m25-report)")
+    args = parser.parse_args()
+
+    runs, rows, warnings = load(args.results)
+    if not runs:
+        sys.exit("m25-report: no run directories (run.env) found")
+    os.makedirs(args.output, exist_ok=True)
+
+    with open(os.path.join(args.output, "report.csv"), "w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=REPORT_COLUMNS)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row_record(row))
+
+    with open(os.path.join(args.output, "cycles.csv"), "w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=CYCLE_COLUMNS, extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            for cyc in row.cycles:
+                rec = dict(cyc.env)
+                rec.update(run=cyc.run["run_name"], kernel=row.kernel, kparams=row.kparams, config=row.name)
+                writer.writerow(rec)
+
+    write_markdown(os.path.join(args.output, "report.md"), runs, rows, warnings)
+    for warning in warnings:
+        print("warning:", warning, file=sys.stderr)
+    print(f"{len(runs)} run(s), {len(rows)} configuration row(s) -> {args.output}/report.md, report.csv, cycles.csv")
+
+
+if __name__ == "__main__":
+    main()

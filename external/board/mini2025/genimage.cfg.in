@@ -1,0 +1,38 @@
+image boot.vfat {
+	vfat {
+		label = "M25BOOT"
+		extraargs = "-F 32"
+		file EFI { image = "efi-part/EFI" }
+		file bzImage { image = "bzImage" }
+		file rootfs.cpio.zst { image = "rootfs.cpio.zst" }
+	}
+	size = @BOOT_MB@M
+}
+
+image data.vfat {
+	vfat {
+		label = "M25DATA"
+		extraargs = "-F 32"
+		file mini2025.conf { image = "data-part/mini2025.conf" }
+		file boot-extra.cfg { image = "data-part/boot-extra.cfg" }
+		file README.txt { image = "data-part/README.txt" }
+		file plans { image = "data-part/plans" }
+	}
+	size = 512M
+}
+
+image mini2025.img {
+	hdimage {
+		partition-table-type = "gpt"
+	}
+	partition boot {
+		image = "boot.vfat"
+		partition-type-uuid = U
+		offset = 1M
+		bootable = true
+	}
+	partition data {
+		image = "data.vfat"
+		partition-type-uuid = F
+	}
+}
