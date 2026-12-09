@@ -82,6 +82,7 @@ DATA_ERR=""
 data_mount() {
 	local _dev _try
 	data_mounted && return 0
+	mkdir -p "$DATA_MNT"
 	_try=0
 	while [ "$_try" -lt 5 ]; do
 		if _dev=$(data_find); then
