@@ -1,0 +1,361 @@
+#!/bin/sh
+# mini2025 sleep-characterisation harness: main runner.
+#
+#   m25-run                 plan from the kernel command line (m25.plan=) or
+#                           from mini2025.conf on the M25DATA partition
+#   m25-run --plan NAME     run NAME now (comma-separated names are chained)
+#   m25-run --list          list available plans
+#   m25-run --check NAME    parse a plan and print the configurations
+#
+# Safety properties (see README "What the image will never do"):
+#   - only a USB partition labelled M25DATA is ever mounted
+#   - the fan is handed back to the EC on every exit path
+#   - no EFI variable is written unless efi_pstore=1 is set by the operator
+
+. /usr/lib/m25/lib.sh
+. /usr/lib/m25/modules.sh
+. /usr/lib/m25/capture.sh
+. /usr/lib/m25/health.sh
+. /usr/lib/m25/prereq.sh
+. /usr/lib/m25/plan.sh
+
+mkdir -p "$M25_RUN" "$M25_RUN/plans"
+CONF=$M25_RUN/mini2025.conf
+PLAN=""
+COUNTDOWN=10
+
+case ${1:-} in
+--list) plan_list; exit 0 ;;
+--check)
+	plan_parse "${2:?plan name}" "$M25_RUN/check.list" || exit 1
+	awk -F'\t' '{ printf "%2d  %-22s %s\n", NR, $1, $2 }' "$M25_RUN/check.list"
+	exit 0 ;;
+--plan) PLAN=${2:?plan name}; COUNTDOWN=3 ;;
+'') ;;
+*) echo "usage: m25-run [--plan NAME | --list | --check NAME]" >&2; exit 2 ;;
+esac
+
+conf() { kv_get "$CONF" "$1" "${2:-}"; }
+
+# ---- one-time system setup ------------------------------------------------------
+setup_system() {
+	mountpoint -q $DBG || mount -t debugfs debugfs $DBG 2>/dev/null
+	mountpoint -q /sys/fs/pstore || mount -t pstore pstore /sys/fs/pstore 2>/dev/null
+	hwclock -s -u 2>/dev/null || true
+	echo s2idle > /sys/power/mem_sleep 2>/dev/null || true
+	echo 1 > /sys/power/pm_debug_messages 2>/dev/null || true
+	if [ -w $DBG/dynamic_debug/control ]; then
+		grep -v '^[[:space:]]*\(#\|$\)' "$M25_ETC/dyndbg.conf" | while read -r _q; do
+			echo "$_q" > $DBG/dynamic_debug/control 2>/dev/null || true
+		done
+	fi
+}
+
+# Read configuration, extra plans and the run counter from the stick.
+load_from_stick() {
+	local _f _c
+	group_load usb
+	if ! data_wait 25 || ! data_mount; then
+		warn "results partition ($DATA_LABEL) not usable: ${DATA_ERR:-not found on any USB device}"
+		{ blkid; cat /proc/partitions; grep -E 'fat|nls' /proc/modules; dmesg | tail -n 15; } 2>&1 | sed 's/^/m25: stick-debug: /' > /dev/console
+		return 1
+	fi
+	[ -f "$DATA_MNT/mini2025.conf" ] && tr -d '\r' < "$DATA_MNT/mini2025.conf" > "$CONF"
+	for _f in "$DATA_MNT"/plans/*.plan; do [ -f "$_f" ] && cp "$_f" "$M25_RUN/plans/"; done
+	[ -f "$DATA_MNT/authorized_keys" ] && { mkdir -p /root/.ssh; tr -d '\r' < "$DATA_MNT/authorized_keys" > /root/.ssh/authorized_keys; chmod 700 /root/.ssh; chmod 600 /root/.ssh/authorized_keys; }
+	_c=$(cat "$DATA_MNT/results/.counter" 2>/dev/null)
+	case $_c in ''|*[!0-9]*) _c=0 ;; esac
+	RUN_NO=$((_c + 1))
+	mkdir -p "$DATA_MNT/results"
+	echo "$RUN_NO" > "$DATA_MNT/results/.counter"
+	data_umount
+	return 0
+}
+
+start_ssh() {
+	[ -s /root/.ssh/authorized_keys ] || { warn "ssh=1 but no authorized_keys file on the $DATA_LABEL partition; SSH not started"; return; }
+	group_load usbnet
+	sleep 3
+	dropbear -R -s -p 22 2>/dev/null || warn "dropbear failed to start"
+	(
+		for _n in /sys/class/net/*; do
+			_if=${_n##*/}
+			case $_if in lo) continue ;; esac
+			[ -e "$_n/phy80211" ] && continue
+			ip link set "$_if" up
+			udhcpc -i "$_if" -n -q -t 5 >/dev/null 2>&1 || ip addr add 192.168.77.2/24 dev "$_if"
+			printf 'm25: SSH on %s: %s\n' "$_if" "$(ip -4 -o addr show dev "$_if" | awk '{print $4}')" > /dev/kmsg
+		done
+	) &
+	say "SSH: dropbear started (key login only). Address is DHCP, or 192.168.77.2/24 without a DHCP server."
+}
+
+write_sysinfo() {
+	local _s _f
+	_s=$RUNDIR/sysinfo
+	mkdir -p "$_s/acpi-tables"
+	for _f in /sys/class/dmi/id/*; do
+		[ -f "$_f" ] || continue
+		case ${_f##*/} in *serial*|*uuid*|*asset*|modalias|uevent) continue ;; esac
+		printf '%s=%s\n' "${_f##*/}" "$(rd "$_f")"
+	done > "$_s/dmi.txt"
+	dmidecode 2>/dev/null | grep -v -i -E 'serial number|uuid|asset tag' > "$_s/dmidecode.txt"
+	awk 'NF == 0 { exit } { print }' /proc/cpuinfo > "$_s/cpuinfo.txt"
+	nproc > "$_s/nproc.txt"
+	cat /proc/cmdline > "$_s/cmdline.txt"
+	uname -a > "$_s/uname.txt"
+	zcat /proc/config.gz > "$_s/kernel.config" 2>/dev/null
+	lspci -nn > "$_s/lspci-nn.txt" 2>&1
+	lspci -vvnn > "$_s/lspci-vvnn.txt" 2>&1
+	cat /proc/bus/input/devices > "$_s/input-devices.txt" 2>/dev/null
+	cat /sys/power/mem_sleep > "$_s/mem_sleep.txt" 2>/dev/null
+	cat /proc/meminfo > "$_s/meminfo.txt"
+	dmesg > "$_s/dmesg-boot.txt"
+	for _f in /sys/firmware/acpi/tables/* /sys/firmware/acpi/tables/dynamic/*; do
+		[ -f "$_f" ] && cat "$_f" > "$_s/acpi-tables/${_f##*/}" 2>/dev/null
+	done
+	{
+		echo "# PCI network controllers (class 02xx)"
+		lspci -nn 2>/dev/null | grep -E '\[02[0-9a-f]{2}\]'
+		echo "# identification is completed in each configuration's lspci-k.txt / lsusb.txt once drivers are loaded"
+	} > "$_s/wifi-bt-ident.txt"
+	# records left by a previous crash (only populated with ramoops/efi_pstore)
+	if ls /sys/fs/pstore/* >/dev/null 2>&1; then
+		mkdir -p "$_s/pstore"; cp /sys/fs/pstore/* "$_s/pstore/" 2>/dev/null
+	fi
+	cp "$CONF" "$_s/mini2025.conf" 2>/dev/null
+	cp "$M25_ETC/groups.conf" "$_s/groups.conf"
+	[ -s "$M25_RUN/modprobe.err" ] && cp "$M25_RUN/modprobe.err" "$_s/modprobe-errors.txt"
+	return 0
+}
+
+cleanup() {
+	trap '' INT TERM
+	fan_guard_stop
+	fan_set_ec
+	hub_restore
+	if [ -n "${RUNDIR:-}" ]; then
+		group_loaded usb || group_load usb
+		data_wait 15
+		kv_put "$RUNDIR/run.env" finished "$(now_utc)"
+		kv_put "$RUNDIR/run.env" exit_reason "${EXIT_REASON:-interrupted}"
+		if flush_results; then say "Results saved to the stick: results/$RUN_NAME"
+		else warn "could NOT write results to the stick; they are still in $RUNDIR (RAM) - copy them before powering off"; fi
+	fi
+}
+
+# ---- one configuration ------------------------------------------------------------
+run_config() { # index name "k=v ..."
+	_idx=$1; _name=$2; _kv=$3
+	_mods=$(cfg_get "$_kv" modules none)
+	_cycles=$(cfg_get "$_kv" cycles 3)
+	_dur=$(cfg_get "$_kv" duration 60)
+	_trig=$(cfg_get "$_kv" trigger rtc)
+	_fan=$(cfg_get "$_kv" fan keep)
+	_pwm=$(cfg_get "$_kv" fan_pwm 160)
+	_hub=$(cfg_get "$_kv" hub active)
+	_wait=$(cfg_get "$_kv" wait 10)
+	_health=$(cfg_get "$_kv" health auto)
+	_needbat=$(cfg_get "$_kv" need_battery 0)
+	[ -n "$OVR_CYCLES" ] && _cycles=$OVR_CYCLES
+	[ -n "$OVR_DURATION" ] && _dur=$OVR_DURATION
+
+	CDIR_REL="configs/$(printf '%02d' "$_idx")_$_name"
+	_cdir="$RUNDIR/$CDIR_REL"
+	mkdir -p "$_cdir"
+	_ce="$_cdir/config.env"
+	: > "$_ce"
+	kv_put "$_ce" schema 1
+	kv_put "$_ce" name "$_name"
+	kv_put "$_ce" index "$_idx"
+	kv_put "$_ce" settings "$_kv"
+
+	_want=$(expand_modules "$_mods")
+	case $_fan in
+	unloaded) _want=$(expand_modules "$(echo "$_want" | tr ' ' ','),-fan") ;;
+	ec|manual) _want=$(expand_modules "$(echo "$_want" | tr ' ' ','),fan") ;;
+	esac
+
+	banner "[$_idx/$N_CONFIGS] $_name   modules: ${_want:-none}   ${_cycles}x ${_dur}s $_trig"
+	if ! modules_apply "$_want"; then
+		say "  SKIPPED: $MODULES_SKIP_REASON"
+		kv_put "$_ce" status skipped
+		kv_put "$_ce" skip_reason "$MODULES_SKIP_REASON"
+		flush_results "$CDIR_REL"
+		return 0
+	fi
+	group_loaded usb || say "  USB stack unloaded: results stay in RAM until it is loaded again"
+
+	hub_apply "$_hub"
+	kv_put "$_ce" hub_requested "$_hub"
+	kv_put "$_ce" hub_status "$HUB_STATUS"
+	[ "$_hub" != active ] && say "  internal hub: $HUB_STATUS"
+
+	_fan_status=$_fan
+	case $_fan in
+	ec) fan_hwmon >/dev/null && fan_set_ec || _fan_status="ec-requested-but-gpd_fan-absent" ;;
+	manual)
+		if fan_set_manual "$_pwm"; then fan_guard_start "$TEMP_LIMIT_MC"; _fan_status="manual pwm=$_pwm"
+		else _fan_status="manual-requested-but-gpd_fan-absent"; _fan=keep; fi ;;
+	esac
+	kv_put "$_ce" fan_requested "$(cfg_get "$_kv" fan keep)"
+	kv_put "$_ce" fan_status "$_fan_status"
+	kv_put "$_ce" groups_loaded "$LOADED_GROUPS"
+	kv_put "$_ce" trigger "$_trig"
+	kv_put "$_ce" cycles_requested "$_cycles"
+	kv_put "$_ce" duration_s "$_dur"
+	kv_put "$_ce" status running
+
+	if [ "$_needbat" = 1 ] && [ "$(ac_online)" = 1 ]; then
+		prompt_box "UNPLUG THE CHARGER NOW" "This configuration measures battery drain." "Waiting up to 2 minutes for AC to disappear..."
+		_w=0; while [ "$(ac_online)" = 1 ] && [ "$_w" -lt 120 ]; do sleep 1; _w=$((_w + 1)); done
+		[ "$(ac_online)" = 1 ] && warn "still on AC: drain will be reported as n/a"
+	fi
+
+	prereq_run > "$_cdir/prereq.txt" 2>&1
+	lspci -nnk > "$_cdir/lspci-k.txt" 2>&1
+	lsusb > "$_cdir/lsusb.txt" 2>&1
+	lsusb -t > "$_cdir/lsusb-tree.txt" 2>&1
+	health_snapshot "$_cdir/health-baseline.txt"
+	_pf=$(grep -c '^FAIL' "$_cdir/prereq.txt"); say "  prerequisite checks: $_pf failing (prereq.txt)"
+	flush_results "$CDIR_REL"
+
+	_n=1; _aborted=""
+	while [ "$_n" -le "$_cycles" ]; do
+		_cyc="$_cdir/cycle-$(printf '%02d' "$_n")"
+		[ "$_fan" = manual ] && [ "$_n" -gt 1 ] && fan_set_manual "$_pwm"
+		run_cycle "$_cyc" "$_name" "$_n" "$_trig" "$_dur" "$_fan"
+		health_snapshot "$_cyc/health.txt"
+		health_compare "$_cdir/health-baseline.txt" "$_cyc/health.txt" "$_cyc/cycle.env"
+		[ "$_health" = interactive ] && health_interactive "$_cyc/health.txt"
+		_ir=$(sed -n 's/^\([a-z]*\)_interactive=no-response$/\1/p' "$_cyc/health.txt" | tr '\n' ' ')
+		kv_put "$_cyc/cycle.env" health_interactive_failed "${_ir% }"
+		say "    cycle $_n: $CYCLE_LINE${HEALTH_BROKEN:+  BROKEN AFTER RESUME: $HEALTH_BROKEN}${_ir:+  NO RESPONSE: $_ir}"
+		flush_results "$CDIR_REL"
+		if [ -e "$M25_RUN/overtemp" ]; then
+			_aborted="overtemp $(cat "$M25_RUN/overtemp") mC"
+			warn "temperature limit reached, fan returned to EC control, configuration aborted"
+			break
+		fi
+		_n=$((_n + 1))
+		[ "$_n" -le "$_cycles" ] && sleep "$_wait"
+	done
+
+	fan_guard_stop
+	fan_set_ec
+	hub_restore
+	sed -i 's/^status=running$/status=done/' "$_ce"
+	[ -n "$_aborted" ] && kv_put "$_ce" aborted "$_aborted"
+	flush_results "$CDIR_REL"
+}
+
+print_summary() {
+	banner "SUMMARY  $RUN_NAME"
+	printf '%-24s %-28s %10s %9s\n' CONFIG "S0i3 (per cycle)" "RESID %" "DRAIN mW"
+	for _c in "$RUNDIR"/configs/*; do
+		[ -d "$_c" ] || continue
+		_nm=$(kv_get "$_c/config.env" name)
+		if [ "$(kv_get "$_c/config.env" status)" = skipped ]; then printf '%-24s %s\n' "$_nm" "skipped"; continue; fi
+		_v=""; _r=""; _d=""
+		for _e in "$_c"/cycle-*/cycle.env; do
+			[ -f "$_e" ] || continue
+			_v="$_v$(kv_get "$_e" s0i3 | cut -c1-4) "
+			_r=$(kv_get "$_e" residency_pct); _d=$(kv_get "$_e" drain_mw)
+		done
+		printf '%-24s %-28s %10s %9s\n' "$_nm" "$_v" "${_r:--}" "${_d:--}"
+	done
+	echo "(last cycle's residency and drain shown; tools/m25-report on the results directory gives the full table)"
+}
+
+# ================================ main ================================================
+setup_system
+RUN_NO=0
+load_from_stick && HAVE_STICK=1 || HAVE_STICK=0
+
+[ "$(conf verbose_console 0)" = 1 ] || dmesg -n 4
+[ "$(conf pm_print_times 1)" = 1 ] && echo 1 > /sys/power/pm_print_times 2>/dev/null
+[ "$(conf efi_pstore 0)" = 1 ] && { modprobe efi_pstore 2>/dev/null && echo "efi_pstore loaded: a kernel oops/panic will now be stored in EFI variables"; }
+[ "$(conf ssh 0)" = 1 ] && start_ssh
+
+[ -n "$PLAN" ] || PLAN=$(cmdline_get m25.plan)
+[ -n "$PLAN" ] || PLAN=$(conf plan)
+OVR_CYCLES=$(cmdline_get m25.cycles); [ -n "$OVR_CYCLES" ] || OVR_CYCLES=$(conf cycles)
+OVR_DURATION=$(cmdline_get m25.duration); [ -n "$OVR_DURATION" ] || OVR_DURATION=$(conf duration)
+ON_FINISH=$(cmdline_get m25.on_finish); [ -n "$ON_FINISH" ] || ON_FINISH=$(conf on_finish shell)
+SETTLE=$(conf settle 5)
+S0I3_MIN_PCT=$(conf s0i3_min_pct 90)
+TEMP_LIMIT_MC=$(( $(conf temp_limit_c 85) * 1000 ))
+
+printf '\n\033[1mmini2025 sleep harness %s  -  kernel %s\033[0m\n' "$(cat "$M25_ETC/version" 2>/dev/null)" "$(uname -r)"
+echo "Machine: $(rd /sys/class/dmi/id/sys_vendor) $(rd /sys/class/dmi/id/product_name)  BIOS $(rd /sys/class/dmi/id/bios_version)"
+
+case $PLAN in
+''|shell|none)
+	echo "No test plan selected (m25.plan= on the kernel command line, or plan= in"
+	echo "mini2025.conf on the $DATA_LABEL partition). Available plans:"
+	plan_list
+	exit 0 ;;
+esac
+
+PLAN_LIST=$M25_RUN/plan.list
+if ! plan_parse "$PLAN" "$PLAN_LIST"; then
+	warn "plan '$PLAN' has errors (above); nothing was run"
+	exit 1
+fi
+N_CONFIGS=$(wc -l < "$PLAN_LIST")
+
+RUN_NAME="run-$(printf '%04d' "$RUN_NO")_$(now_utc)_$(uname -r)_$(printf '%s' "$PLAN" | tr ',' '+')"
+RUNDIR=$M25_RUN/work/$RUN_NAME
+mkdir -p "$RUNDIR/configs"
+RE=$RUNDIR/run.env
+: > "$RE"
+kv_put "$RE" schema 1
+kv_put "$RE" harness_version "$(cat "$M25_ETC/version" 2>/dev/null)"
+kv_put "$RE" run_name "$RUN_NAME"
+kv_put "$RE" plan "$PLAN"
+kv_put "$RE" kernel "$(uname -r)"
+kv_put "$RE" kparams "$(cmdline_extra)"
+kv_put "$RE" cmdline "$(cat /proc/cmdline)"
+kv_put "$RE" started "$(now_utc)"
+kv_put "$RE" dmi_sys_vendor "$(rd /sys/class/dmi/id/sys_vendor)"
+kv_put "$RE" dmi_product_name "$(rd /sys/class/dmi/id/product_name)"
+kv_put "$RE" dmi_board_name "$(rd /sys/class/dmi/id/board_name)"
+kv_put "$RE" bios_version "$(rd /sys/class/dmi/id/bios_version)"
+kv_put "$RE" bios_date "$(rd /sys/class/dmi/id/bios_date)"
+kv_put "$RE" bios_release "$(rd /sys/class/dmi/id/bios_release)"
+kv_put "$RE" ec_firmware_release "$(rd /sys/class/dmi/id/ec_firmware_release)"
+kv_put "$RE" cpu "$(awk -F': ' '/^model name/ { print $2; exit }' /proc/cpuinfo)"
+kv_put "$RE" cpu_family_model "$(awk -F': ' '/^cpu family/ { f = $2 } /^model\t/ { print f "/" $2; exit }' /proc/cpuinfo)"
+kv_put "$RE" microcode "$(awk -F': ' '/^microcode/ { print $2; exit }' /proc/cpuinfo)"
+kv_put "$RE" s0i3_min_pct "$S0I3_MIN_PCT"
+kv_put "$RE" n_configs "$N_CONFIGS"
+cp "$PLAN_LIST" "$RUNDIR/plan.list"
+write_sysinfo
+
+trap 'EXIT_REASON=interrupted; cleanup; exit 130' INT TERM
+
+banner "PLAN $PLAN: $N_CONFIGS configurations  ->  results/$RUN_NAME"
+awk -F'\t' '{ printf "  %2d  %-22s %s\n", NR, $1, $2 }' "$PLAN_LIST"
+[ "$HAVE_STICK" = 1 ] || warn "no results partition: everything stays in RAM"
+echo
+echo "Starting in $COUNTDOWN seconds. Ctrl+C now (or at any time) stops the plan and gives a shell."
+sleep "$COUNTDOWN"
+flush_results
+
+CFG_I=0
+while IFS="$(printf '\t')" read -r _cname _ckv <&3; do
+	CFG_I=$((CFG_I + 1))
+	run_config "$CFG_I" "$_cname" "$_ckv"
+done 3< "$PLAN_LIST"
+
+EXIT_REASON=completed
+print_summary | tee "$RUNDIR/summary.txt"
+cleanup
+trap - INT TERM
+printf 'm25: RUN COMPLETE %s\n' "$RUN_NAME" > /dev/kmsg
+
+case $ON_FINISH in
+poweroff) say "on_finish=poweroff: powering off in 5 s"; sleep 5; poweroff ;;
+reboot) say "on_finish=reboot: rebooting in 5 s"; sleep 5; reboot ;;
+esac
+exit 0

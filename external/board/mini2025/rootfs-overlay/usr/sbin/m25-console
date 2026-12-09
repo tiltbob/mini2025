@@ -1,0 +1,19 @@
+#!/bin/sh
+# tty1: run the harness once per boot, then hand over to a root shell.
+exec </dev/tty1 >/dev/tty1 2>&1
+export HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin TERM=linux
+if [ ! -e /run/m25/console-done ]; then
+	mkdir -p /run/m25
+	: > /run/m25/console-done
+	# Ctrl+C must reach m25-run (which cleans up and exits) but not kill this
+	# wrapper; a handler, unlike "ignore", is not inherited by the child.
+	trap : INT
+	/usr/sbin/m25-run
+	trap - INT
+fi
+echo
+echo "Root shell on tty1. More shells: Alt+F2, Alt+F3."
+echo "  m25-run --plan NAME   run a plan now      m25-run --list   list plans"
+echo "  poweroff / reboot"
+cd /root
+exec /bin/sh -l

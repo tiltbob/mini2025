@@ -1,0 +1,3 @@
+title Full: every driver loaded, as a desktop distribution would (quick first answer)
+set cycles=5 duration=60 trigger=rtc
+config full modules=full

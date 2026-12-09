@@ -1,0 +1,6 @@
+/buildroot/
+/output/
+/dist/
+/.cache/
+__pycache__/
+*.pyc

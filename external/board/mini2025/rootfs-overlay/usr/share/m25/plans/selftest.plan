@@ -1,0 +1,5 @@
+title Self-test used by the QEMU boot test (short cycles, exercises load/unload paths)
+set cycles=2 duration=6 trigger=rtc wait=2
+config st-usb     modules=usb
+config st-min     modules=none cycles=1
+config st-groups  modules=usb,nvme,i2c,hid fan=ec hub=unbound cycles=1

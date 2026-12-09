@@ -1,0 +1,8 @@
+title Fan: gpd-fan unloaded, loaded in EC mode, loaded in manual mode
+# The manual configuration deliberately suspends with pwm1_enable=1. EC
+# control is restored right after each resume, on exit, on Ctrl+C, and by a
+# watchdog if any sensor reaches temp_limit_c (default 85 C).
+set modules=full,-coldplug cycles=3 duration=60 trigger=rtc
+config fan-unloaded fan=unloaded
+config fan-ec       fan=ec
+config fan-manual   fan=manual fan_pwm=160

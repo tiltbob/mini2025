@@ -1,0 +1,5 @@
+title Hub: internal USB hub 05e3:0606 active, unbound, port disabled
+set modules=full,-coldplug cycles=3 duration=60 trigger=rtc
+config hub-active  hub=active
+config hub-unbound hub=unbound
+config hub-portoff hub=portoff

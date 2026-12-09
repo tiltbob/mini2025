@@ -1,0 +1,3 @@
+title Resume health: after each resume you confirm display, keyboard, touchpad, gamepad, IMU
+set modules=full,-coldplug duration=30 trigger=rtc
+config health-check cycles=3 health=interactive
